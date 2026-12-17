@@ -446,9 +446,9 @@ static bool i3c_map_shared_memory(SCSIDiskState *s, Error **errp)
 static void phison_set_socket_keepalive(int fd)
 {
     int enable = 1;
-    int idle   = 5;   // start probing after 3s of no traffic
-    int intvl  = 1;   // 1s between each probe
-    int cnt    = 3;   // 3 consecutive unanswered probes = dead
+    int idle   = 5;   // start probing after 2s of no traffic
+    int intvl  = 1;   // 2s between each probe
+    int cnt    = 5;   // 2 consecutive unanswered probes = dead
 
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,  &idle,  sizeof(idle));
@@ -464,7 +464,7 @@ static void phison_set_socket_keepalive(int fd)
     // into minutes). Effectively acts as an upper bound for the
     // keepalive sequence too, since it doesn't care whether the
     // unacked packet was a probe or actual data.
-    unsigned int user_timeout_ms = 15000;
+    unsigned int user_timeout_ms = 25000;
     setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
 }
 // ============================================================
@@ -706,14 +706,15 @@ static int phison_model_socket_use(int sock_fd, void *data, size_t size, bool is
                 return -1; // 斷線回傳 -1
             } 
             
-            // 檢查是否是因為超時引發的錯誤
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                printf("[Socket %d] Recv TIMEOUT triggered (%ld 秒)\n", sock_fd, timeout.tv_sec);
-                return -2; // 超時回傳 -2
+            // 檢查是否是因為超時引發的錯誤或訊號打斷
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                printf("[Socket %d] Recv interrupted or timed out! errno: %d (%s), timeout setting: %ld s, received: %ld/%ld bytes\n", 
+                       sock_fd, errno, strerror(errno), timeout.tv_sec, received, size);
+                return -2; // 超時/打斷回傳 -2
             }
 
-            printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes (errno: %d)\n", 
-                    sock_fd, received, size, errno);
+            printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes (errno: %d, %s)\n", 
+                    sock_fd, received, size, errno, strerror(errno));
             return -1;
         }
 
@@ -737,6 +738,7 @@ static int send_cdb_to_i3c_phison_model_tester(
     int send_ret, recv_ret;
     int sock_fd = s->phison_model_tester_socket; // 注意：I3C 使用 i3c_port_socket
     int vmid = get_vmid_from_qmp_chardev();
+    int64_t start_us = g_get_monotonic_time();   /* 開始等待的時間點 (微秒, monotonic) */
     int stuck_seconds = 0;
 
     memcpy(info.cdb, cdb, sizeof(info.cdb));
@@ -764,7 +766,7 @@ static int send_cdb_to_i3c_phison_model_tester(
             break;
         } else if (recv_ret == -2) {
             /* 接收超時：累加卡住秒數並更新 status 檔案 */
-            stuck_seconds++;
+            stuck_seconds = (int)((g_get_monotonic_time() - start_us) / G_USEC_PER_SEC);
             phison_socket_update_status("I3C", vmid, s->phison_model_tester_ip, qemu_name, stuck_seconds);
         } else {
             /* 其他錯誤 (例如連線中斷) */
