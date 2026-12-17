@@ -7770,7 +7770,7 @@ static int nvme_start_ctrl(NvmeCtrl *n)
     nvme_set_timestamp(n, 0ULL);
 
     nvme_select_iocs(n);
-
+    
     return 0;
 }
 
@@ -8246,14 +8246,15 @@ static int phison_model_socket_use(int sock_fd, void *data, size_t size, bool is
                 return -1; // 斷線回傳 -1
             } 
             
-            // 檢查是否是因為超時引發的錯誤
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                printf("[Socket %d] Recv TIMEOUT triggered (%ld 秒)\n", sock_fd, timeout.tv_sec);
-                return -2; // 超時回傳 -2
+            // 檢查是否是因為超時引發的錯誤或訊號打斷
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                printf("[Socket %d] Recv interrupted or timed out! errno: %d (%s), timeout setting: %ld s, received: %ld/%ld bytes\n", 
+                       sock_fd, errno, strerror(errno), timeout.tv_sec, received, size);
+                return -2; // 超時/打斷回傳 -2
             }
 
-            printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes (errno: %d)\n", 
-                    sock_fd, received, size, errno);
+            printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes (errno: %d, %s)\n", 
+                    sock_fd, received, size, errno, strerror(errno));
             return -1;
         }
 
@@ -8467,7 +8468,12 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
     NvmeCtrl *n = (NvmeCtrl *)opaque;
 
     trace_pci_nvme_mmio_write(addr, data, size);
-
+    uint16_t bdf = pci_get_bdf(PCI_DEVICE(n));
+    printf("[nvme_mmio_write] Get BDF = 0x%04X (%02x:%02x.%x)\n",
+               bdf,
+               (bdf >> 8) & 0xFF,
+               PCI_SLOT(PCI_DEVICE(n)->devfn),
+               PCI_FUNC(PCI_DEVICE(n)->devfn));
     if (pci_is_vf(PCI_DEVICE(n)) && !nvme_sctrl(n)->scs &&
         addr != NVME_REG_CSTS) {
         trace_pci_nvme_err_ignored_mmio_vf_offline(addr, size);
@@ -8551,7 +8557,7 @@ static void phison_set_socket_keepalive(int fd)
     int enable = 1;
     int idle   = 5;   // start probing after 3s of no traffic
     int intvl  = 1;   // 1s between each probe
-    int cnt    = 3;   // 3 consecutive unanswered probes = dead
+    int cnt    = 5;   // 3 consecutive unanswered probes = dead
 
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,  &idle,  sizeof(idle));
@@ -8567,7 +8573,7 @@ static void phison_set_socket_keepalive(int fd)
     // into minutes). Effectively acts as an upper bound for the
     // keepalive sequence too, since it doesn't care whether the
     // unacked packet was a probe or actual data.
-    unsigned int user_timeout_ms = 15000;
+    unsigned int user_timeout_ms = 25000;
     setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
 }
 
@@ -8726,6 +8732,7 @@ static void phison_rpc_read_handler(void *opaque)
     PhisonMMIoOpResult send_data = {0};
     bool is_send = false;
     int vmid = get_vmid_from_qmp_chardev();
+    int64_t start_us = g_get_monotonic_time();
     int stuck_seconds = 0;
     int ret;
 
@@ -8738,7 +8745,7 @@ static void phison_rpc_read_handler(void *opaque)
                                          qemu_name, 0);
             break;
         } else if (ret == -2) {
-            stuck_seconds++;
+            stuck_seconds = (int)((g_get_monotonic_time() - start_us) / G_USEC_PER_SEC);
             phison_socket_update_status("RPC", vmid, n->params.phison_model_ip,
                                          qemu_name, stuck_seconds);
         } else {
@@ -8804,6 +8811,20 @@ static void phison_rpc_read_handler(void *opaque)
         is_send = true;
         send_data.result = 1;
         send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+    else if (receive.result == PHISON_MODEL_MMIO_RESULT_GET_BDF)
+    {
+        uint16_t bdf = pci_get_bdf(pci);
+        printf("[phison_rpc_read_handler] Get BDF = 0x%04X (%02x:%02x.%x)\n",
+               bdf,
+               (bdf >> 8) & 0xFF,
+               PCI_SLOT(pci->devfn),
+               PCI_FUNC(pci->devfn));
+
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = (uint64_t)bdf;
         phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
     }
     else
@@ -9155,7 +9176,7 @@ static uint64_t nvme_mmio_read_phison_model(void *opaque, hwaddr addr, unsigned 
     if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) == 0) {
         PhisonMMIoOpResult result;
         int stuck_seconds = 0;
-
+        int64_t start_us = g_get_monotonic_time();
         while (true)
         {
             int ret = phison_model_socket_use(sock_fd, &result, sizeof(result), false);
@@ -9166,7 +9187,8 @@ static uint64_t nvme_mmio_read_phison_model(void *opaque, hwaddr addr, unsigned 
                                              qemu_name, 0);
                 break;
             } else if (ret == -2) {
-                stuck_seconds++;
+                // stuck_seconds++;
+                stuck_seconds = (int)((g_get_monotonic_time() - start_us) / G_USEC_PER_SEC);
                 phison_socket_update_status("NVME Register", vmid, n->params.phison_model_ip,
                                              qemu_name, stuck_seconds);
             } else {        
@@ -10365,7 +10387,7 @@ static uint32_t nvme_pci_read_config_phison_model(PCIDevice *dev, uint32_t addre
     if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) == 0) {
         PhisonMMIoOpResult result;
         int stuck_seconds = 0;
-
+        int64_t start_us = g_get_monotonic_time();
         while (true)
         {
             int ret = phison_model_socket_use(sock_fd, &result, sizeof(result), false);
@@ -10376,7 +10398,8 @@ static uint32_t nvme_pci_read_config_phison_model(PCIDevice *dev, uint32_t addre
                                              qemu_name, 0);
                 break;
             } else if (ret == -2) {
-                stuck_seconds++;
+                // stuck_seconds++;
+                stuck_seconds = (int)((g_get_monotonic_time() - start_us) / G_USEC_PER_SEC);
                 phison_socket_update_status("PCI Config Space", vmid, n->params.phison_model_ip,
                                              qemu_name, stuck_seconds);
             } else {
@@ -10385,6 +10408,7 @@ static uint32_t nvme_pci_read_config_phison_model(PCIDevice *dev, uint32_t addre
                 {
                     phison_on_disconnect(n);
                 }
+                break;
             }
         }
     }
