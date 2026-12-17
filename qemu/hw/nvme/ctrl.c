@@ -224,6 +224,8 @@
 
 #include <stdio.h>
 
+#include <poll.h>
+
 #define NVME_MAX_IOQPAIRS 0xffff
 #define NVME_DB_SIZE  4
 #define NVME_SPEC_VER 0x00010400
@@ -241,6 +243,7 @@
 #define PHISON_MODEL_RPC_MODE_ENABLED(n)  ((n->params.phison_model_rpc_port > 0) && (n->params.phison_model_ip))
 #define PHISON_MODEL_NVME_MODE_ENABLED(n)  ((n->params.phison_model_nvme_port > 0) && (n->params.phison_model_ip))
 #define PHISON_MODEL_PCI_MODE_ENABLED(n)  ((n->params.phison_model_pci_port > 0) && (n->params.phison_model_ip))
+#define PHISON_MODEL_RECONNECT_ENABLED(n)  ((n->params.reconnect == true))
 #define NVME_GUEST_ERR(trace, fmt, ...) \
     do { \
         (trace_##trace)(__VA_ARGS__); \
@@ -8204,12 +8207,14 @@ static void nvme_write_bar(NvmeCtrl *n, hwaddr offset, uint64_t data,
 
 // Obsoleted End
 
+// 支援 Timeout 的 phison_model_socket_use
+// 成功回傳 0，一般錯誤回傳 -1，超時回傳 -2
 static int phison_model_socket_use(int sock_fd, void *data, size_t size, bool is_send) 
 {
     if (sock_fd < 0 || !data || size == 0) {
         return -1;
     }
-
+    printf("Use socket (fd %d), is_send = %d\n", sock_fd, is_send);
     if (is_send) {
         // --- 執行發送邏輯 ---
         ssize_t sent = send(sock_fd, data, size, 0);
@@ -8220,23 +8225,47 @@ static int phison_model_socket_use(int sock_fd, void *data, size_t size, bool is
     } 
     else {
         // --- 執行接收邏輯 ---
-        // 使用 MSG_WAITALL 確保收齊 caller 指定的 size 長度
+        
+        // 1. 設定超時時間（例如：設定為 10 秒，可根據需求調整秒數或微秒）
+        struct timeval timeout;
+        timeout.tv_sec = 1;  // 10 秒
+        timeout.tv_usec = 0;
+
+        // 設定 Socket 接收超時屬性
+        if (setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) < 0) {
+            printf("[Socket %d] setsockopt SO_RCVTIMEO 失敗\n", sock_fd);
+            return -1;
+        }
+
+        // 使用 MSG_WAITALL 確保收齊，此時若超過 2 秒沒收完會被中斷並回傳錯誤
         ssize_t received = recv(sock_fd, data, size, MSG_WAITALL);
 
         if (received < (ssize_t)size) {
             if (received == 0) {
                 printf("[Socket %d] Connection closed by model\n", sock_fd);
-            } else {
-                printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes\n", 
-                        sock_fd, received, size);
+                return -1; // 斷線回傳 -1
+            } 
+            
+            // 檢查是否是因為超時引發的錯誤
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                printf("[Socket %d] Recv TIMEOUT triggered (%ld 秒)\n", sock_fd, timeout.tv_sec);
+                return -2; // 超時回傳 -2
             }
+
+            printf("[Socket %d] Recv failed or incomplete: %ld/%ld bytes (errno: %d)\n", 
+                    sock_fd, received, size, errno);
             return -1;
         }
+
+        // 2. 接收成功後，建議把超時重設回 0（代表無限期阻塞），避免影響 QEMU 其他潛在的 Socket 操作
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 0;
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     }
+printf("phison_model_socket_use Action completed\n");
 
     return 0;
 }
-//
 
 static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -8453,16 +8482,665 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
         nvme_process_db(n, addr, data);
     }
 }
+#include "chardev/char.h"
+static int get_vmid_from_qmp_chardev(void)
+{
+    /* 1. 透過 ID "qmp" 尋找對應的 Chardev 物件 */
+    Chardev *chr = qemu_chr_find("qmp");
+    if (!chr) {
+        qemu_log("Failed to find 'qmp' chardev!\n");
+        return -1;
+    }
 
+    /* 2. 檢查其 label/filename (通常包含 path=/var/run/qemu-server/101.qmp) */
+    const char *filename = chr->filename;
+    if (!filename) {
+        return -1;
+    }
+
+    /* 
+     * filename 的格式通常為: "socket:path=/var/run/qemu-server/101.qmp,server=on..."
+     * 我們尋找 "/qemu-server/" 這個特徵字串
+     */
+    const char *p = strstr(filename, "/qemu-server/");
+    if (p) {
+        p += strlen("/qemu-server/"); /* 指向 "101.qmp..." */
+        int vmid = atoi(p);           /* atoi 會自動在遇到非數字 (即 .qmp) 時停止 */
+        if (vmid > 0) {
+            return vmid;
+        }
+    }
+
+    return -1;
+}
+
+
+static void phison_socket_update_status(const char *desc, int vmid,
+                                         const char *model_ip,
+                                         const char *vm_name,
+                                         int stuck_seconds)
+{
+    char path[64];
+    FILE *f;
+
+    snprintf(path, sizeof(path), "/tmp/VM%d_socket_status", vmid);
+    f = fopen(path, "w");
+    if (f) {
+        if (stuck_seconds == 0) {
+            fprintf(f, "[%s] socket ok\n", desc);
+        } else {
+            fprintf(f, "[%s] socket stuck for %d seconds\n", desc, stuck_seconds);
+        }
+        fclose(f);
+    }
+
+    if (stuck_seconds > 0 && stuck_seconds % 10 == 0) {
+        error_report("[QEMU NVME Agent][%s] Socket stuck for %d seconds "
+                      "(Model VM IP: %s | Pattern VM Name: %s | Pattern VMID: %d)",
+                      desc, stuck_seconds,
+                      model_ip ? model_ip : "N/A",
+                      vm_name, vmid);
+    }
+}
+// ============================================================
+// TCP keepalive + user timeout: lets the kernel detect a
+// sudden-death peer without any application-level heartbeat
+// ============================================================
+static void phison_set_socket_keepalive(int fd)
+{
+    int enable = 1;
+    int idle   = 5;   // start probing after 3s of no traffic
+    int intvl  = 1;   // 1s between each probe
+    int cnt    = 3;   // 3 consecutive unanswered probes = dead
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,  &idle,  sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT,   &cnt,   sizeof(cnt));
+
+    // Hard ceiling on "time since the last ACK we received", in ms.
+    // This covers BOTH real outbound data waiting on a retransmit
+    // AND the keepalive probes above waiting on a response — if
+    // either goes unacknowledged past this timeout, the connection
+    // is force-failed immediately instead of waiting out TCP's
+    // much longer default retransmission backoff (which can run
+    // into minutes). Effectively acts as an upper bound for the
+    // keepalive sequence too, since it doesn't care whether the
+    // unacked packet was a probe or actual data.
+    unsigned int user_timeout_ms = 15000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+}
+
+#include "hw/qdev-core.h"   /* qdev_find_recursive(), qdev_get_parent_bus(), BusState, DeviceState */
+#include "hw/sysbus.h"      /* sysbus_get_default() */
+#include "hw/pci/pci.h"     /* PCIDevice, pci_is_express(), pci_word_test_and_*_mask() */
+#include "hw/pci/pcie.h"    /* PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_DLLLA */
+#include "qom/object.h"     /* object_dynamic_cast() */
+
+/*
+ * 设置/清除 Link Status 寄存器里的 Data Link Layer Link Active (DLLLA) 位
+ * dev:    必须是带 PCI Express capability 的 PCIDevice
+ * active: true = 置 1, false = 置 0
+ * 返回值: true = 成功, false = 该 device 不是 PCIe / 没有 exp cap
+ */
+static bool pcie_lnksta_set_dllla(PCIDevice *dev, bool active)
+{
+    uint8_t *exp_cap;
+    uint16_t lnksta_before, lnksta_after;
+
+    printf("[pcie_lnksta_set_dllla] enter: dev=%p, active=%d\n", dev, active);
+
+    if (!dev) {
+        printf("[pcie_lnksta_set_dllla] FAIL: dev is NULL\n");
+        return false;
+    }
+
+    printf("[pcie_lnksta_set_dllla] dev qom type = %s\n",
+           object_get_typename(OBJECT(dev)));
+
+    if (!pci_is_express(dev)) {
+        printf("[pcie_lnksta_set_dllla] FAIL: dev is not a PCIe device\n");
+        return false;
+    }
+    printf("[pcie_lnksta_set_dllla] pci_is_express(dev) == true\n");
+
+    if (!dev->exp.exp_cap) {
+        printf("[pcie_lnksta_set_dllla] FAIL: exp.exp_cap == 0 (no PCIe capability found)\n");
+        return false;
+    }
+    printf("[pcie_lnksta_set_dllla] exp_cap offset = 0x%x\n", dev->exp.exp_cap);
+
+    exp_cap = dev->config + dev->exp.exp_cap;
+
+    lnksta_before = pci_get_word(exp_cap + PCI_EXP_LNKSTA);
+    printf("[pcie_lnksta_set_dllla] LNKSTA before = 0x%04x (DLLLA=%d)\n",
+           lnksta_before,
+           !!(lnksta_before & PCI_EXP_LNKSTA_DLLLA));
+
+    if (active) {
+        printf("[pcie_lnksta_set_dllla] setting DLLLA bit (0x%04x)\n",
+               PCI_EXP_LNKSTA_DLLLA);
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
+                                    PCI_EXP_LNKSTA_DLLLA);
+    } else {
+        printf("[pcie_lnksta_set_dllla] clearing DLLLA bit (0x%04x)\n",
+               PCI_EXP_LNKSTA_DLLLA);
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                      PCI_EXP_LNKSTA_DLLLA);
+    }
+
+    lnksta_after = pci_get_word(exp_cap + PCI_EXP_LNKSTA);
+    printf("[pcie_lnksta_set_dllla] LNKSTA after  = 0x%04x (DLLLA=%d)\n",
+           lnksta_after,
+           !!(lnksta_after & PCI_EXP_LNKSTA_DLLLA));
+
+    printf("[pcie_lnksta_set_dllla] exit: success\n");
+    return true;
+}
+
+
+/*
+ * 拓扑: pcie-root-port -> upstream_bus -> n (NvmeCtrl)
+ * 找到 n 所插入的上游 bus，再找到该 bus 的拥有者（即 pcie-root-port 本身），
+ * 对 root port 的 config space 操作 DLLLA 位。
+ * 返回值: true = 成功, false = 找不到 / parent 不是 PCI device
+ */
+static bool pcie_lnksta_set_bridge_dllla(NvmeCtrl *n, bool active)
+{
+    DeviceState *n_dev;
+    BusState *upstream_bus;
+    DeviceState *bridge_devstate;
+    PCIDevice *dev;
+    bool ret;
+
+    printf("[pcie_lnksta_set_bridge_dllla] enter: n=%p, active=%d\n", n, active);
+
+    if (!n) {
+        printf("[pcie_lnksta_set_bridge_dllla] FAIL: n is NULL\n");
+        return false;
+    }
+
+    /* step 0: n 自己作为 DeviceState */
+    n_dev = DEVICE(n);
+    printf("[pcie_lnksta_set_bridge_dllla] step0: n_dev=%p, qom type=%s\n",
+           n_dev, object_get_typename(OBJECT(n_dev)));
+
+    /* step 1: 拿到 n 所插入的上游 bus（root port 创建的 downstream bus），
+     *         不是 n 自己创建的 n->bus！ */
+    upstream_bus = qdev_get_parent_bus(n_dev);
+    printf("[pcie_lnksta_set_bridge_dllla] step1: upstream_bus=%p, bus name=%s, bus qom type=%s\n",
+           upstream_bus,
+           upstream_bus && upstream_bus->name ? upstream_bus->name : "(null)",
+           upstream_bus ? object_get_typename(OBJECT(upstream_bus)) : "(null)");
+
+    if (!upstream_bus) {
+        printf("[pcie_lnksta_set_bridge_dllla] FAIL: upstream_bus is NULL\n");
+        return false;
+    }
+
+    /* step 2: 拿到这条上游 bus 的 parent device（即 pcie-root-port 本身） */
+    bridge_devstate = upstream_bus->parent;
+    printf("[pcie_lnksta_set_bridge_dllla] step2: upstream_bus->parent=%p\n", bridge_devstate);
+
+    if (!bridge_devstate) {
+        printf("[pcie_lnksta_set_bridge_dllla] FAIL: upstream_bus->parent is NULL "
+               "(n is directly on the main PCI bus, no bridge above it)\n");
+        return false;
+    }
+    printf("[pcie_lnksta_set_bridge_dllla] step2: bridge_devstate qom type=%s, id=%s\n",
+           object_get_typename(OBJECT(bridge_devstate)),
+           bridge_devstate->id ? bridge_devstate->id : "(no id)");
+
+    /* step 3: 转成 PCIDevice，用 dynamic_cast 避免类型不对时直接 abort */
+    dev = (PCIDevice *)object_dynamic_cast(OBJECT(bridge_devstate), TYPE_PCI_DEVICE);
+    printf("[pcie_lnksta_set_bridge_dllla] step3: object_dynamic_cast -> dev=%p\n", dev);
+
+    if (!dev) {
+        printf("[pcie_lnksta_set_bridge_dllla] FAIL: bridge_devstate (%s) is NOT a PCIDevice\n",
+               object_get_typename(OBJECT(bridge_devstate)));
+        return false;
+    }
+
+    printf("[pcie_lnksta_set_bridge_dllla] step3 OK: dev qom type=%s, name=%s\n",
+           object_get_typename(OBJECT(dev)),
+           dev->name);
+
+    /* step 4: 真正去改 root port 自己的 LNKSTA（预期 exp_cap offset 应为 0x54 附近） */
+    ret = pcie_lnksta_set_dllla(dev, active);
+
+    printf("[pcie_lnksta_set_bridge_dllla] exit: ret=%d\n", ret);
+    return ret;
+}
+
+
+// ============================================================
+// Callback chain: NVMe → PCI → RPC
+// ============================================================
+static void phison_reconnect_start(NvmeCtrl *n);
+
+static void phison_rpc_read_handler(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    PCIDevice *pci = PCI_DEVICE(n);
+    PhisonMMIoOpResult receive = {0};
+    PhisonMMIoOpResult send_data = {0};
+    bool is_send = false;
+    int vmid = get_vmid_from_qmp_chardev();
+    int stuck_seconds = 0;
+    int ret;
+
+    while (true) {
+        ret = phison_model_socket_use((int)n->phison_model_rpc_client_socket,
+                                       (void*) &receive, sizeof(PhisonMMIoOpResult),
+                                       is_send);
+        if (ret == 0) {
+            phison_socket_update_status("RPC", vmid, n->params.phison_model_ip,
+                                         qemu_name, 0);
+            break;
+        } else if (ret == -2) {
+            stuck_seconds++;
+            phison_socket_update_status("RPC", vmid, n->params.phison_model_ip,
+                                         qemu_name, stuck_seconds);
+        } else {
+            printf("[phison_rpc_read_handler] Connection closed or error. Unregistering FD.\n");
+            qemu_set_fd_handler(n->phison_model_rpc_client_socket, NULL, NULL, NULL);
+            return;
+        }
+    }
+
+    printf("[phison_rpc_read_handler] receive data! result = 0x%lX, data = 0x%lX\n", receive.result, receive.data);
+
+    if (receive.result == PHISON_MODEL_MMIO_RESULT_MSIX)
+    {
+        uint16_t vector = receive.data;
+        printf("Assert MSIX...\n");
+        msix_notify(pci, vector);
+        printf("MSIX completed!\n");
+
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+    else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_USE)
+    {
+        uint16_t vector = (uint16_t) receive.data;
+        printf("Mark MSIX vector %d use...\n", vector);
+        if (vector < pci->msix_entries_nr && !pci->msix_entry_used[vector])
+        {
+            msix_vector_use(pci, vector);
+        }
+        printf("MSIX vector use successfully!\n");
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+    else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_UNUSE)
+    {
+        uint16_t vector = (uint16_t) receive.data;
+        printf("Mark MSIX vector %d unuse...\n", vector);
+        if (vector < pci->msix_entries_nr && pci->msix_entry_used[vector])
+        {
+            msix_vector_unuse(pci, vector);
+        }
+        printf("MSIX vector unuse successfully!\n");
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+    else if (receive.result == PHISON_MODEL_MMIO_RESULT_SET_BRIDGE_DLLLA)
+    {   
+        bool val_to_set = (receive.data == 1) ? true : false;
+        bool ok;
+        printf("[phison_rpc_read_handler] PHISON_MODEL_MMIO_RESULT_SET_BRIDGE_DLLLA\n");
+        if (val_to_set) printf("[phison_rpc_read_handler] Activate Bridge Link\n");
+        else printf("[phison_rpc_read_handler] Deactivate Bridge Link\n");
+        ok = pcie_lnksta_set_bridge_dllla(n, val_to_set);
+        printf("[phison_rpc_read_handler] pcie_lnksta_set_bridge_dllla(false) returned %d\n", ok);
+        if (val_to_set) printf("[phison_rpc_read_handler] Activate Bridge Link successfully!\n");
+        else printf("[phison_rpc_read_handler] Deactivate Bridge Link successfully!\n");
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+    else
+    {
+        printf("Unknown RPC call = %ld!!\n", receive.result);
+        is_send = true;
+        send_data.result = 1;
+        send_data.data = 0;
+        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
+    }
+}
+
+
+// ============================================================
+// Non-blocking connect helper
+// ============================================================
+static int phison_start_connect(const char *ip, uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    return fd;
+}
+
+// ============================================================
+// 斷線時統一呼叫這個
+// ============================================================
+static void phison_on_disconnect(NvmeCtrl *n)
+{
+    if (n->phison_conn_state == PHISON_CONN_RECONNECTING) return;
+    printf("[Socket] Disconnected, starting reconnect\n");
+
+    // 清掉所有 socket，不管哪條觸發的
+    if (n->phison_model_nvme_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_nvme_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_nvme_client_socket);
+        n->phison_model_nvme_client_socket = -1;
+    }
+    if (n->phison_model_pci_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_pci_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_pci_client_socket);
+        n->phison_model_pci_client_socket = -1;
+    }
+    if (n->phison_model_rpc_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_rpc_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_rpc_client_socket);
+        n->phison_model_rpc_client_socket = -1;
+    }
+
+    n->phison_conn_state = PHISON_CONN_DISCONNECTED;
+    phison_reconnect_start(n);
+}
+
+// ============================================================
+// Disconnect detection handlers (MSG_PEEK)
+// ============================================================
+static void phison_nvme_disconnect_handler(void *opaque)
+{
+    printf("This is phison_nvme_disconnect_handler\n");
+    NvmeCtrl *n = opaque;
+    int fd = n->phison_model_nvme_client_socket;
+
+    char buf[1];
+    int ret = recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+
+    if (ret == 0) {
+        printf("[NVMe Socket] Disconnected (EOF), triggering reconnect\n");
+        qemu_set_fd_handler(n->phison_model_nvme_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_nvme_client_socket);
+        n->phison_model_nvme_client_socket = -1;
+        phison_on_disconnect(n);
+    } else if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        printf("[NVMe Socket] Disconnected (errno=%d: %s), triggering reconnect\n",
+               errno, strerror(errno));
+        phison_on_disconnect(n);
+    }
+}
+
+static void phison_pci_disconnect_handler(void *opaque)
+{
+    printf("This is phison_pci_disconnect_handler\n");
+    NvmeCtrl *n = opaque;
+    int fd = n->phison_model_pci_client_socket;
+
+    char buf[1];
+    int ret = recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+
+    if (ret == 0) {
+        printf("[PCI Socket] Disconnected (EOF), triggering reconnect\n");
+        qemu_set_fd_handler(n->phison_model_pci_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_pci_client_socket);
+        n->phison_model_pci_client_socket = -1;
+        phison_on_disconnect(n);
+    } else if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        printf("[PCI Socket] Disconnected (errno=%d: %s), triggering reconnect\n",
+               errno, strerror(errno));
+        phison_on_disconnect(n);
+    }
+}
+
+static void phison_rpc_disconnect_handler(void *opaque)
+{
+    printf("This is phison_rpc_disconnect_handler\n");
+    NvmeCtrl *n = opaque;
+    int fd = n->phison_model_rpc_client_socket;
+
+    char buf[1];
+    int ret = recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+
+    if (ret == 0) {
+        printf("[RPC Socket] Disconnected (EOF), triggering reconnect\n");
+        qemu_set_fd_handler(n->phison_model_rpc_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_rpc_client_socket);
+        n->phison_model_rpc_client_socket = -1;
+        phison_on_disconnect(n);
+        return;
+    } else if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        printf("[RPC Socket] Disconnected (errno=%d: %s), triggering reconnect\n",
+               errno, strerror(errno));
+        phison_on_disconnect(n);
+        return;
+    }
+
+    // 有實際資料，交給原本的 RPC handler
+    phison_rpc_read_handler(opaque);
+}
+
+// ============================================================
+// 重連失敗：關掉全部 socket，schedule cooldown timer
+// ============================================================
+static void phison_reconnect_fail(NvmeCtrl *n, int fd)
+{
+    if (fd >= 0) {
+        qemu_set_fd_handler(fd, NULL, NULL, NULL);
+        close(fd);
+    }
+
+    if (n->phison_model_nvme_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_nvme_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_nvme_client_socket);
+        n->phison_model_nvme_client_socket = -1;
+    }
+    if (n->phison_model_pci_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_pci_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_pci_client_socket);
+        n->phison_model_pci_client_socket = -1;
+    }
+    if (n->phison_model_rpc_client_socket >= 0) {
+        qemu_set_fd_handler(n->phison_model_rpc_client_socket, NULL, NULL, NULL);
+        close(n->phison_model_rpc_client_socket);
+        n->phison_model_rpc_client_socket = -1;
+    }
+
+    printf("[Reconnect] Failed, retry in 1s\n");
+    n->phison_conn_state = PHISON_CONN_DISCONNECTED;
+    timer_mod(n->phison_reconnect_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1000);
+}
+
+// --- Step 3: RPC 連上 ---
+static void phison_on_rpc_connected(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int fd = n->phison_reconnect_fd;
+
+    // 先把 writable handler 拔掉
+    qemu_set_fd_handler(fd, NULL, NULL, NULL);
+
+    int err = 0; socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    if (err != 0) {
+        printf("[Reconnect] RPC failed: %s\n", strerror(err));
+        phison_reconnect_fail(n, fd);
+        return;
+    }
+
+    // 還原 blocking mode
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+
+    phison_set_socket_keepalive(fd);
+    n->phison_model_rpc_client_socket = fd;
+
+    // 掛上 RPC disconnect handler（含資料處理）
+    qemu_set_fd_handler(fd, phison_rpc_read_handler, NULL, n);
+    printf("[Reconnect] RPC OK (fd=%d)\n", fd);
+
+    n->phison_conn_state = PHISON_CONN_CONNECTED;
+    printf("[Reconnect] All sockets connected\n");
+}
+
+// --- Step 2: PCI 連上，繼續 RPC ---
+static void phison_on_pci_connected(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    PCIDevice *pci_dev = PCI_DEVICE(n);
+    int fd = n->phison_reconnect_fd;
+
+    qemu_set_fd_handler(fd, NULL, NULL, NULL);
+
+    int err = 0; socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    if (err != 0) {
+        printf("[Reconnect] PCI failed: %s\n", strerror(err));
+        phison_reconnect_fail(n, fd);
+        return;
+    }
+
+    // 還原 blocking mode
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+
+    phison_set_socket_keepalive(fd);
+    n->phison_model_pci_client_socket = fd;
+    pci_dev->config_read  = nvme_pci_read_config_phison_model;
+    pci_dev->config_write = nvme_pci_write_config_phison_model;
+
+    // 掛上 PCI disconnect handler
+    qemu_set_fd_handler(fd, phison_pci_disconnect_handler, NULL, n);
+    printf("[Reconnect] PCI OK (fd=%d)\n", fd);
+
+    if (PHISON_MODEL_RPC_MODE_ENABLED(n)) {
+        int rfd = phison_start_connect(n->params.phison_model_ip,
+                                       n->params.phison_model_rpc_port);
+        if (rfd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = rfd;
+        qemu_set_fd_handler(rfd, NULL, phison_on_rpc_connected, n);
+    } else {
+        n->phison_conn_state = PHISON_CONN_CONNECTED;
+        printf("[Reconnect] All sockets connected\n");
+    }
+}
+
+// --- Step 1: NVMe 連上，繼續 PCI ---
+static void phison_on_nvme_connected(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int fd = n->phison_reconnect_fd;
+
+    qemu_set_fd_handler(fd, NULL, NULL, NULL);
+
+    int err = 0; socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    if (err != 0) {
+        printf("[Reconnect] NVMe failed: %s\n", strerror(err));
+        phison_reconnect_fail(n, fd);
+        return;
+    }
+
+    // 還原 blocking mode
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+
+    phison_set_socket_keepalive(fd);
+    n->phison_model_nvme_client_socket = fd;
+
+    // 掛上 NVMe disconnect handler
+    qemu_set_fd_handler(fd, phison_nvme_disconnect_handler, NULL, n);
+    printf("[Reconnect] NVMe OK (fd=%d)\n", fd);
+
+    if (PHISON_MODEL_PCI_MODE_ENABLED(n)) {
+        int pfd = phison_start_connect(n->params.phison_model_ip,
+                                       n->params.phison_model_pci_port);
+        if (pfd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = pfd;
+        qemu_set_fd_handler(pfd, NULL, phison_on_pci_connected, n);
+    } else if (PHISON_MODEL_RPC_MODE_ENABLED(n)) {
+        int rfd = phison_start_connect(n->params.phison_model_ip,
+                                       n->params.phison_model_rpc_port);
+        if (rfd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = rfd;
+        qemu_set_fd_handler(rfd, NULL, phison_on_rpc_connected, n);
+    } else {
+        n->phison_conn_state = PHISON_CONN_CONNECTED;
+        printf("[Reconnect] All sockets connected\n");
+    }
+}
+
+// --- 入口 ---
+static void phison_reconnect_start(NvmeCtrl *n)
+{
+    if (n->phison_conn_state == PHISON_CONN_RECONNECTING) return;
+
+    n->phison_conn_state = PHISON_CONN_RECONNECTING;
+    printf("[Reconnect] Starting...\n");
+
+    if (PHISON_MODEL_NVME_MODE_ENABLED(n)) {
+        int fd = phison_start_connect(n->params.phison_model_ip,
+                                      n->params.phison_model_nvme_port);
+        if (fd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = fd;
+        qemu_set_fd_handler(fd, NULL, phison_on_nvme_connected, n);
+    } else if (PHISON_MODEL_PCI_MODE_ENABLED(n)) {
+        int fd = phison_start_connect(n->params.phison_model_ip,
+                                      n->params.phison_model_pci_port);
+        if (fd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = fd;
+        qemu_set_fd_handler(fd, NULL, phison_on_pci_connected, n);
+    } else if (PHISON_MODEL_RPC_MODE_ENABLED(n)) {
+        int fd = phison_start_connect(n->params.phison_model_ip,
+                                      n->params.phison_model_rpc_port);
+        if (fd < 0) { phison_reconnect_fail(n, -1); return; }
+        n->phison_reconnect_fd = fd;
+        qemu_set_fd_handler(fd, NULL, phison_on_rpc_connected, n);
+    }
+}
+
+// --- Timer cooldown callback ---
+static void phison_reconnect_timer_cb(void *opaque)
+{
+    phison_reconnect_start((NvmeCtrl *)opaque);
+}
+
+// ============================================================
+// MMIO handlers
+// ============================================================
 static uint64_t nvme_mmio_read_phison_model(void *opaque, hwaddr addr, unsigned size)
 {
     NvmeCtrl *n = (NvmeCtrl *)opaque;
-    int sock_fd = n->phison_model_nvme_client_socket;
-    
-    // 預讀 QEMU 原生的 MMIO 數值 (BAR0/BAR1 寄存器狀態)
     uint64_t local_val = nvme_mmio_read(opaque, addr, size);
-    uint64_t final_val = local_val;
-
+    uint64_t final_val = 0;
+    if (n->phison_conn_state != PHISON_CONN_CONNECTED) {
+        printf("[MMIO READ] Not connected (state=%d), returning local\n",
+               n->phison_conn_state);
+        return 0;
+    }
+ 
     PhisonMMIoOpInfo info = {
         .op     = PHISON_MODEL_MMIO_OP_READ,
         .size   = (uint32_t)size,
@@ -8470,45 +9148,72 @@ static uint64_t nvme_mmio_read_phison_model(void *opaque, hwaddr addr, unsigned 
         .data   = 0
     };
 
-    // 1. 發送讀取請求
+    printf("[MMIO 18299] Read | Addr:0x%08lX | Sz:%d\n", addr, size);
+
+    int vmid = get_vmid_from_qmp_chardev();
+    int sock_fd = n->phison_model_nvme_client_socket;
     if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) == 0) {
-        PhisonMMIoOpResult resp = {0};
-        // 2. 接收 Model 回傳的結果
-        if (phison_model_socket_use(sock_fd, &resp, sizeof(resp), false) == 0) {
-            final_val = resp.data;
-        } else {
-            // 如果失敗，socket_use 內部會印出錯誤，這裡做標記即可
-            final_val = 0;
-            printf("[MMIO 18299] Read failed, using local value\n");
+        PhisonMMIoOpResult result;
+        int stuck_seconds = 0;
+
+        while (true)
+        {
+            int ret = phison_model_socket_use(sock_fd, &result, sizeof(result), false);
+
+            if (ret == 0) {
+                final_val = result.data;
+                phison_socket_update_status("NVME Register", vmid, n->params.phison_model_ip,
+                                             qemu_name, 0);
+                break;
+            } else if (ret == -2) {
+                stuck_seconds++;
+                phison_socket_update_status("NVME Register", vmid, n->params.phison_model_ip,
+                                             qemu_name, stuck_seconds);
+            } else {        
+                printf("[NVMe] READ response failed (Addr:0x%lX)\n", addr);
+                if (PHISON_MODEL_RECONNECT_ENABLED(n))
+                {
+                    phison_on_disconnect(n);
+                }
+                break;
+            }
         }
     }
-
-    printf("[MMIO 18299] Read | Addr:0x%08lX | Sz:%d | Local:0x%08lX | Model:0x%08lX\n", 
+ 
+    printf("[MMIO 18299] Read | Addr:0x%08lX | Sz:%d | Local:0x%08lX | Model:0x%08lX\n",
            addr, size, local_val, final_val);
-
     return final_val;
 }
 
 static void nvme_mmio_write_phison_model(void *opaque, hwaddr addr, uint64_t data,
                                          unsigned size)
-{    
+{
     NvmeCtrl *n = (NvmeCtrl *)opaque;
-    int sock_fd = n->phison_model_nvme_client_socket;
-
+ 
+    if (n->phison_conn_state != PHISON_CONN_CONNECTED) {
+        printf("[MMIO WRITE] Not connected (state=%d), dropping write\n",
+               n->phison_conn_state);
+        return;
+    }
+ 
     PhisonMMIoOpInfo info = {
         .op     = PHISON_MODEL_MMIO_OP_WRITE,
         .size   = (uint32_t)size,
         .offset = (uint64_t)addr,
         .data   = data
     };
-
-    // 1. 發送寫入請求
-    phison_model_socket_use(sock_fd, &info, sizeof(info), true);
-
+ 
+    int sock_fd = n->phison_model_nvme_client_socket;
+    if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) != 0) {
+        printf("[MMIO WRITE] Socket error, triggering reconnect\n");
+        if (PHISON_MODEL_RECONNECT_ENABLED(n))
+        {
+            phison_on_disconnect(n);
+        }
+        return;
+    }
+ 
     printf("[MMIO 18299] Write | Addr:0x%08lX | Sz:%d | Data:0x%08lX\n", addr, size, data);
-    
-    // 註：通常 MMIO 寫入後，QEMU 也需要更新內部狀態 (如寫入門鈴寄存器)
-    // 如果需要並行處理，請在此呼叫 nvme_mmio_write(opaque, addr, data, size);
 }
 
 static const MemoryRegionOps nvme_mmio_ops = {
@@ -8917,131 +9622,6 @@ static DOEProtocol doe_spdm_prot[] = {
     { }
 };
 
-// static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
-// {
-//     ERRP_GUARD();
-//     uint8_t *pci_conf = pci_dev->config;
-//     uint64_t bar_size;
-//     unsigned msix_table_offset = 0, msix_pba_offset = 0;
-//     unsigned nr_vectors;
-//     int ret;
-
-//     printf("[nvme_init_pci] Init MSIX ...\n");
-
-//     if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
-//         bar_size = nvme_mbar_size(n->params.max_ioqpairs + 1, 0, NULL, NULL);
-//         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
-//                               bar_size);
-//         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
-//                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->iomem);
-//         ret = msix_init_exclusive_bar(pci_dev, n->params.msix_qsize, 4, errp);
-//     } else {
-//         assert(n->params.msix_qsize >= 1);
-
-//         /* add one to max_ioqpairs to account for the admin queue pair */
-//         if (!pci_is_vf(pci_dev)) {
-//             nr_vectors = n->params.msix_qsize;
-//             bar_size = nvme_mbar_size(n->params.max_ioqpairs + 1,
-//                                       nr_vectors, &msix_table_offset,
-//                                       &msix_pba_offset);
-//         } else {
-//             NvmeCtrl *pn = NVME(pcie_sriov_get_pf(pci_dev));
-//             NvmePriCtrlCap *cap = &pn->pri_ctrl_cap;
-
-//             nr_vectors = le16_to_cpu(cap->vifrsm);
-//             bar_size = nvme_mbar_size(le16_to_cpu(cap->vqfrsm), nr_vectors,
-//                                       &msix_table_offset, &msix_pba_offset);
-//         }
-
-//         memory_region_init(&n->bar0, OBJECT(n), "nvme-bar0", bar_size);
-//         // memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
-//         //                       msix_table_offset);
-//         if(PHISON_MODEL_NVME_MODE_ENABLED(n)){
-//             memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops_phison, n, "nvme",
-//                                 msix_table_offset);
-//         }else{
-//             memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
-//                                 msix_table_offset);
-//         }
-//         memory_region_add_subregion(&n->bar0, 0, &n->iomem);
-
-//         if (pci_is_vf(pci_dev)) {
-//             pcie_sriov_vf_register_bar(pci_dev, 0, &n->bar0);
-//         } else {
-//             pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
-//                              PCI_BASE_ADDRESS_MEM_TYPE_64, &n->bar0);
-//         }
-
-//         ret = msix_init(pci_dev, nr_vectors,
-//                         &n->bar0, 0, msix_table_offset,
-//                         &n->bar0, 0, msix_pba_offset, 0x40, errp); // fix at 0x40
-//     }
-
-//     if (ret == -ENOTSUP) {
-//         /* report that msix is not supported, but do not error out */
-//         warn_report_err(*errp);
-//         *errp = NULL;
-//     } else if (ret < 0) {
-//         /* propagate error to caller */
-//         return false;
-//     }
-
-//     nvme_update_msixcap_ts(pci_dev, n->conf_msix_qsize);
-
-//     pcie_cap_deverr_init(pci_dev);
-//     return true;
-
-//     pci_conf[PCI_INTERRUPT_PIN] = pci_is_vf(pci_dev) ? 0 : 1;
-//     pci_config_set_prog_interface(pci_conf, 0x2);
-
-//     if (n->params.use_intel_id) {
-//         pci_config_set_vendor_id(pci_conf, PCI_VENDOR_ID_INTEL);
-//         pci_config_set_device_id(pci_conf, PCI_DEVICE_ID_INTEL_NVME);
-//     } else {
-//         pci_config_set_vendor_id(pci_conf, PCI_VENDOR_ID_REDHAT);
-//         pci_config_set_device_id(pci_conf, PCI_DEVICE_ID_REDHAT_NVME);
-//     }
-
-//     pci_config_set_class(pci_conf, PCI_CLASS_STORAGE_EXPRESS);
-//     nvme_add_pm_capability(pci_dev, 0x60);
-//     pcie_endpoint_cap_init(pci_dev, 0x80);
-//     pcie_cap_flr_init(pci_dev);
-//     if (n->params.sriov_max_vfs) {
-//         pcie_ari_init(pci_dev, 0x100);
-//     }
-
-//     /* DOE Initialisation */
-//     if (pci_dev->spdm_port) {
-//         uint16_t doe_offset = n->params.sriov_max_vfs ?
-//                                   PCI_CONFIG_SPACE_SIZE + PCI_ARI_SIZEOF
-//                                   : PCI_CONFIG_SPACE_SIZE;
-
-//         pcie_doe_init(pci_dev, &pci_dev->doe_spdm, doe_offset,
-//                       doe_spdm_prot, true, 0);
-
-//         pci_dev->doe_spdm.spdm_socket = spdm_socket_connect(pci_dev->spdm_port,
-//                                                             errp);
-
-//         if (pci_dev->doe_spdm.spdm_socket < 0) {
-//             return false;
-//         }
-//     }
-
-//     if (n->params.cmb_size_mb) {
-//         nvme_init_cmb(n, pci_dev);
-//     }
-
-//     if (n->pmr.dev) {
-//         nvme_init_pmr(n, pci_dev);
-//     }
-
-//     if (!pci_is_vf(pci_dev) && n->params.sriov_max_vfs) {
-//         nvme_init_sriov(n, pci_dev, 0x120);
-//     }
-
-//     return true;
-// }
-
 static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
 {
     ERRP_GUARD();
@@ -9329,157 +9909,7 @@ void nvme_attach_ns(NvmeCtrl *n, NvmeNamespace *ns)
                             BDRV_REQUEST_MAX_BYTES / nvme_l2b(ns, 1));
 }
 
-// static void phison_socket_read_handler(void *opaque) {
-//     NvmeCtrl *n = opaque;
-//     PCIDevice *pci = PCI_DEVICE(n);
-//     PhisonMMIoOpResult result;
-//     printf("[phison_socket_read_handler] n = %p\n", n);
-//     // send_mmio_op_to_phison_model_ver2(&result, n, addr, size, PHISON_MODEL_MMIO_OP_WRITE, data);
-//     int bytes_received = recv(n->phison_model_nvme_client_socket, &result, sizeof(PhisonMMIoOpResult), 0);
-//     if (bytes_received == 0) {
-//         // The client has closed the connection
-//         printf("nvme phison model socket model closed connection\n");
-//         close(n->phison_model_nvme_client_socket);
-//         n->phison_model_nvme_client_socket = -1;
-//         result.result = PHISON_MODEL_MMIO_RESULT_FAIL;
-//         return;
-//     } else if (bytes_received < 0) {
-//         printf("nvme phison model socket recv fail\n");
-//         close(n->phison_model_nvme_client_socket);
-//         n->phison_model_nvme_client_socket = -1;
-//         result.result = PHISON_MODEL_MMIO_RESULT_FAIL;
-//         return;
-//     } 
-//     printf("result.result = %ld | result.data = %ld\n", result.result, result.data);
-//     if (result.result == PHISON_MODEL_MMIO_RESULT_MSIX)
-//     {
-//         printf("Assert MSIX...\n");
-//         uint64_t vector = result.data;
-//         if (!pci->msix_entry_used[vector])
-//         {
-//             msix_vector_use(pci, vector);
-//         }
-//         msix_notify(pci, vector);
-//         printf("MSIX completed!\n");
-//     }
 
-// }
-
-// static void *nvme_rpc_thread(void *opaque)
-// {
-//     NvmeCtrl *n = opaque;
-//     PCIDevice *pci = PCI_DEVICE(n);
-
-//     while (true) {
-//         printf("[nvme_rpc_thread] This is RPC thread! phison_model_rpc_client_socket = %d\n", n->phison_model_rpc_client_socket);
-//         PhisonMMIoOpResult send = {0};
-//         PhisonMMIoOpResult receive = {0};
-//         bool is_send = false;
-//         printf("[nvme_rpc_thread] Listening!\n");
-//         // phison_model_recv_mmio_result(n, &receive);
-//         phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &receive, sizeof(PhisonMMIoOpResult), is_send);
-//         printf("[nvme_rpc_thread] receive data! result = 0x%lX, data = 0x%lX\n", receive.result, receive.data);
-//         if (receive.result == PHISON_MODEL_MMIO_RESULT_MSIX)
-//         {
-//             uint16_t vector = receive.data;
-//             printf("Assert MSIX...\n");
-//             // if (vector < pci->msix_entries_nr && !pci->msix_entry_used[vector])
-//             // {
-//             //     msix_vector_use(pci, vector);
-//             // }
-//             msix_notify(pci, vector);
-//             printf("MSIX completed!\n");
-//         }
-//         else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_USE)
-//         {
-//             uint16_t vector = (uint16_t) receive.data;
-//             printf("Mark MSIX vector %d use...\n", vector);
-//             if (vector < pci->msix_entries_nr && !pci->msix_entry_used[vector])
-//             {
-//                 msix_vector_use(pci, vector);
-//             }
-//             is_send = true;
-//             send.result = 1;
-//             send.data = 0;
-//             phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send, sizeof(PhisonMMIoOpResult), is_send);
-            
-//         }
-//         else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_UNUSE)
-//         {
-//             uint16_t vector = (uint16_t) receive.data;
-//             printf("Mark MSIX vector %d unuse...\n", vector);
-//             if (vector < pci->msix_entries_nr && pci->msix_entry_used[vector])
-//             {
-//                 msix_vector_unuse(pci, vector);
-//             }
-//             is_send = true;
-//             send.result = 1;
-//             send.data = 0;
-//             phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send, sizeof(PhisonMMIoOpResult), is_send);
-//         }
-//     }
-//     return NULL;
-// }
-
-static void phison_rpc_read_handler(void *opaque)
-{
-    NvmeCtrl *n = opaque;
-    PCIDevice *pci = PCI_DEVICE(n);
-    PhisonMMIoOpResult receive = {0};
-    PhisonMMIoOpResult send_data = {0};
-    bool is_send = false;
-
-    int ret = phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &receive, sizeof(PhisonMMIoOpResult), is_send);
-
-    if (ret < 0) {
-        printf("[phison_rpc_read_handler] Connection closed or error. Unregistering FD.\n");
-        qemu_set_fd_handler(n->phison_model_rpc_client_socket, NULL, NULL, NULL);
-        return;
-    }
-
-    printf("[phison_rpc_read_handler] receive data! result = 0x%lX, data = 0x%lX\n", receive.result, receive.data);
-
-    if (receive.result == PHISON_MODEL_MMIO_RESULT_MSIX)
-    {
-        uint16_t vector = receive.data;
-        printf("Assert MSIX...\n");
-        msix_notify(pci, vector);
-        printf("MSIX completed!\n");
-
-        is_send = true;
-        send_data.result = 1;
-        send_data.data = 0;
-        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
-    }
-    else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_USE)
-    {
-        uint16_t vector = (uint16_t) receive.data;
-        printf("Mark MSIX vector %d use...\n", vector);
-        if (vector < pci->msix_entries_nr && !pci->msix_entry_used[vector])
-        {
-            msix_vector_use(pci, vector);
-        }
-        
-        is_send = true;
-        send_data.result = 1;
-        send_data.data = 0;
-        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
-    }
-    else if (receive.result == PHISON_MODEL_MMIO_RESULT_MARK_VEC_UNUSE)
-    {
-        uint16_t vector = (uint16_t) receive.data;
-        printf("Mark MSIX vector %d unuse...\n", vector);
-        if (vector < pci->msix_entries_nr && pci->msix_entry_used[vector])
-        {
-            msix_vector_unuse(pci, vector);
-        }
-        
-        is_send = true;
-        send_data.result = 1;
-        send_data.data = 0;
-        phison_model_socket_use((int)n->phison_model_rpc_client_socket, (void*) &send_data, sizeof(PhisonMMIoOpResult), is_send);
-    }
-}
 
 static void nvme_realize(PCIDevice *pci_dev, Error **errp)
 {
@@ -9565,8 +9995,14 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
             error_setg(errp, "nvme phison model socket connect fail.");
             return;
         }
+        phison_set_socket_keepalive(n->phison_model_nvme_client_socket);
         // qemu_set_fd_handler(n->phison_model_nvme_client_socket, phison_socket_read_handler, NULL, n);
-
+        if (PHISON_MODEL_RECONNECT_ENABLED(n))
+        {
+            printf("NVMe Reconnect Enabled!\n");
+            qemu_set_fd_handler(n->phison_model_nvme_client_socket, phison_nvme_disconnect_handler, NULL, n);
+        }
+        
     }
     
     n->phison_model_pci_client_socket = -1;
@@ -9596,6 +10032,17 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
             return;
         }
 
+        phison_set_socket_keepalive(n->phison_model_pci_client_socket);
+        if (PHISON_MODEL_RECONNECT_ENABLED(n))
+        {
+            printf("PCI Reconnect Enabled!\n");
+            qemu_set_fd_handler(n->phison_model_pci_client_socket, phison_pci_disconnect_handler, NULL, n);
+        }
+        else
+        {
+            printf("PCI Reconnect Disabled!\n");
+        }
+        
         pci_dev->config_read = nvme_pci_read_config_phison_model;
         pci_dev->config_write = nvme_pci_write_config_phison_model;
     }
@@ -9627,12 +10074,28 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
             error_setg(errp, "RPC phison model socket connect fail.");
             return;
         }
+        phison_set_socket_keepalive(n->phison_model_rpc_client_socket);
         // 告訴 QEMU 的 Main Loop：「當這個 RPC Socket 有資料可以讀的時候，請呼叫 phison_rpc_read_handler」
-        qemu_set_fd_handler(n->phison_model_rpc_client_socket, phison_rpc_read_handler, NULL, n);
+        if (PHISON_MODEL_RECONNECT_ENABLED(n)) 
+        {
+            printf("RPC Reconnect Enabled!\n");
+            qemu_set_fd_handler(n->phison_model_rpc_client_socket, phison_rpc_disconnect_handler, NULL, n);
+        }
+        else
+        {
+            printf("RPC Reconnect Disabled!\n");
+            qemu_set_fd_handler(n->phison_model_rpc_client_socket, phison_rpc_read_handler, NULL, n);
+
+        }
 
         printf("[nvme_init] Registered RPC read handler for socket %d\n", n->phison_model_rpc_client_socket);
 
     }
+
+    n->phison_reconnect_fd    = -1;
+    n->phison_conn_state      = PHISON_CONN_CONNECTED;
+    n->phison_reconnect_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                            phison_reconnect_timer_cb, n);
     
     printf("nvme realize done\n");
     fflush(stdout);
@@ -9744,6 +10207,8 @@ static Property nvme_props[] = {
     DEFINE_PROP_UINT16("phison_model_nvme_port", NvmeCtrl, params.phison_model_nvme_port, 0),
     DEFINE_PROP_UINT16("phison_model_pci_port", NvmeCtrl, params.phison_model_pci_port, 0),
     DEFINE_PROP_UINT16("phison_model_rpc_port", NvmeCtrl, params.phison_model_rpc_port, 0),
+
+    DEFINE_PROP_BOOL("reconnect", NvmeCtrl, params.reconnect, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 
@@ -9824,48 +10289,6 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
     
 }
 
-// static void nvme_pci_write_config_phison_model(PCIDevice *dev, uint32_t address,
-//                                   uint32_t val, int len)
-// {
-//     pci_default_write_config(dev, address, val, len); // Inside got MSIX cap config write
-//     PhisonMMIoOpResult result;
-//     send_mmio_op_to_phison_model_pci_ver2(&result, dev, address, len, PHISON_MODEL_MMIO_OP_WRITE, val);
-//     uint64_t ret_val = result.data;
-//     bool is_send = true;
-//     printf("[MMIO 18300] Op:1 (0:Read|1:Write) | Sz:%d | Addr:0x%X | Data:0x%X\n", len, (uint32_t)address, val);
-//     printf("[MMIO 18300] Op:1 (0:Read|1:Write) | Sz:%d | Addr:0x%X | Data:0x%X\n", len, (uint32_t)address, val);
-//     return;
-//     // send_mmio_op_to_phison_model_pci(dev, address, len, PHISON_MODEL_MMIO_OP_WRITE, val);
-// }
-static void nvme_pci_write_config_phison_model(PCIDevice *dev, uint32_t address,
-                                               uint32_t val, int len)
-{
-    NvmeCtrl *n = NVME(dev);
-    int sock_fd = n->phison_model_pci_client_socket;
-
-    // 先更新 QEMU 內部的配置空間狀態
-    pci_default_write_config(dev, address, val, len);
-    // nvme_pci_write_config(dev, address, val, len);
-
-    PhisonMMIoOpInfo info = {
-        .op     = PHISON_MODEL_MMIO_OP_WRITE,
-        .size   = (uint32_t)len,
-        .offset = (uint64_t)address,
-        .data   = (uint64_t)val
-    };
-    phison_model_socket_use(sock_fd, &info, sizeof(info), true);
-    // 傳送寫入請求
-    // if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) == 0) {
-        // PhisonMMIoOpResult result;
-        // 等待 Model 確認寫入完成（同步）
-        // if (phison_model_socket_use(sock_fd, &result, sizeof(result), false) < 0) {
-        //     printf("[Socket] Model WRITE response failed (Addr:0x%X)\n", address);
-        // }
-    // }
-
-    printf("[MMIO 18300] Write | Addr:0x%04X | Val:0x%08X | Len:%d\n", address, val, len);
-}
-
 static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
 {
     uint32_t val;
@@ -9877,49 +10300,99 @@ static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
     return pci_default_read_config(dev, address, len);
 }
 
+// ============================================================
+// PCI config handlers
+// ============================================================
+static void nvme_pci_write_config_phison_model(PCIDevice *dev, uint32_t address,
+                                               uint32_t val, int len)
+{
+    NvmeCtrl *n = NVME(dev);
+ 
+    // 先更新 QEMU 內部狀態
+    pci_default_write_config(dev, address, val, len);
+ 
+    if (n->phison_conn_state != PHISON_CONN_CONNECTED) {
+        printf("[PCI WRITE] Not connected (state=%d), dropping write\n",
+               n->phison_conn_state);
+        return;
+    }
+ 
+    PhisonMMIoOpInfo info = {
+        .op     = PHISON_MODEL_MMIO_OP_WRITE,
+        .size   = (uint32_t)len,
+        .offset = (uint64_t)address,
+        .data   = (uint64_t)val
+    };
+ 
+    int sock_fd = n->phison_model_pci_client_socket;
+    if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) != 0) {
+        
+        if (PHISON_MODEL_RECONNECT_ENABLED(n))
+        {
+            printf("[PCI WRITE] Socket error, triggering reconnect\n");
+            phison_on_disconnect(n);
+        }
+        return;
+    }
+ 
+    printf("[MMIO 18300] Write | Addr:0x%04X | Val:0x%08X | Len:%d\n", address, val, len);
+}
+
 static uint32_t nvme_pci_read_config_phison_model(PCIDevice *dev, uint32_t address, int len)
 {
     NvmeCtrl *n = NVME(dev);
-    int sock_fd = n->phison_model_pci_client_socket;
-    
-    // 預讀 QEMU 本地數值作為 Fallback
     uint32_t local_val = nvme_pci_read_config(dev, address, len);
-    uint32_t final_val = local_val;
-
+    uint32_t final_val = 0xFFFFFFFF;
+    if (n->phison_conn_state != PHISON_CONN_CONNECTED) {
+        printf("[PCI READ] Not connected (state=%d), returning 0xFFFFFFFF\n",
+               n->phison_conn_state);
+        return 0xFFFFFFFF;
+    }
+ 
     PhisonMMIoOpInfo info = {
         .op     = PHISON_MODEL_MMIO_OP_READ,
         .size   = (uint32_t)len,
         .offset = (uint64_t)address,
         .data   = 0
     };
+    int vmid = get_vmid_from_qmp_chardev();
 
+    printf("[MMIO 18300] Read  | Addr:0x%04X\n", 
+           address);
+
+    int sock_fd = n->phison_model_pci_client_socket;
     // 請求讀取
     if (phison_model_socket_use(sock_fd, &info, sizeof(info), true) == 0) {
         PhisonMMIoOpResult result;
-        if (phison_model_socket_use(sock_fd, &result, sizeof(result), false) == 0) {
-            final_val = (uint32_t)result.data;
-        } else {
-            printf("[Socket] Model READ response failed (Addr:0x%X)\n", address);
+        int stuck_seconds = 0;
+
+        while (true)
+        {
+            int ret = phison_model_socket_use(sock_fd, &result, sizeof(result), false);
+
+            if (ret == 0) {
+                final_val = (uint32_t)result.data;
+                phison_socket_update_status("PCI Config Space", vmid, n->params.phison_model_ip,
+                                             qemu_name, 0);
+                break;
+            } else if (ret == -2) {
+                stuck_seconds++;
+                phison_socket_update_status("PCI Config Space", vmid, n->params.phison_model_ip,
+                                             qemu_name, stuck_seconds);
+            } else {
+                printf("[PCI] Model READ response failed (Addr:0x%X)\n", address);
+                if (PHISON_MODEL_RECONNECT_ENABLED(n))
+                {
+                    phison_on_disconnect(n);
+                }
+            }
         }
     }
-
     printf("[MMIO 18300] Read  | Addr:0x%04X | Model:0x%08X | Local:0x%08X\n", 
            address, final_val, local_val);
 
     return final_val;
 }
-// static uint32_t nvme_pci_read_config_phison_model(PCIDevice *dev, uint32_t address, int len)
-// {
-//     uint32_t ret_val = nvme_pci_read_config(dev, address, len);
-//     PhisonMMIoOpResult result;
-//     send_mmio_op_to_phison_model_pci_ver2(&result, dev, address, len, PHISON_MODEL_MMIO_OP_READ, 0);
-
-//     uint64_t ret_val2 = result.data;
-//     // printf("[MMIO 18300] Op:0 (0:Read|1:Write) | Sz:%d | Addr:0x%X | Data:0x%X\n", len, (uint32_t)address, ret_val);
-//     printf("[MMIO 18300] Op:0 (0:Read|1:Write) | Sz:%d | Addr:0x%X | Data:0x%X | Data_model: 0x%lx\n", len, (uint32_t)address, ret_val, ret_val2);
-//     return ret_val2;
-//     send_mmio_op_to_phison_model_pci(dev, address, len, PHISON_MODEL_MMIO_OP_READ, 0);
-// }
 
 static const VMStateDescription nvme_vmstate = {
     .name = "nvme",
